@@ -1,0 +1,430 @@
+library(haven); library(dplyr)
+demo <- read_xpt("C:\\Users\\Downloads\\DEMO_I.xpt")
+bmx <- read_xpt("C:\\Users\\Downloads\\BMX_I.xpt")
+dxx <- read_xpt("C:\\Users\\Downloads\\DXX_I.xpt")
+ogtt <- read_xpt("C:\\Users\\Downloads\\OGTT_I.xpt")
+glu <- read_xpt("C:\\Users\\Downloads\\GLU_I.xpt")
+ghb <- read_xpt("C:\\Users\\Downloads\\GHB_I.xpt")
+diq <- read_xpt("C:\\Users\\Downloads\\DIQ_I.xpt")
+
+data <- ghb %>%
+  left_join(demo %>% select(SEQN, RIDAGEYR, RIAGENDR,RIDEXPRG), by = "SEQN") %>%
+  left_join(bmx %>% select(SEQN, BMXBMI, BMXWAIST), by = "SEQN") %>%
+  left_join(glu %>% select(SEQN, LBXGLU), by = "SEQN") %>%
+  left_join(ogtt %>% select(SEQN, LBXGLT), by = "SEQN") %>%
+  left_join(dxx %>% select(SEQN, DXDTOPF), by = "SEQN") %>%
+  left_join(diq %>% select(SEQN, DIQ010, DIQ050, DIQ070), by = "SEQN") %>%
+  filter(
+    RIDAGEYR >= 18, RIDAGEYR <= 59,# 配合 DXX 的年齡上限
+    is.na(RIDEXPRG) | RIDEXPRG != 1 # 只排除確認懷孕者，保留 NA
+  )
+range(data$RIDAGEYR)
+nrow(data)
+
+data1 <- data %>%
+  mutate(
+    diabetes = case_when(
+      # 任一項符合即為糖尿病
+      LBXGH >= 6.5 |
+        LBXGLU >= 126 |
+        LBXGLT >= 200 |
+        DIQ010 == 1 |
+        DIQ050 == 1 |
+        DIQ070 == 1 ~ 1,
+      
+      # 未符合上述條件，且三項檢驗不是全部缺失，即為非糖尿病
+      !(is.na(LBXGH) & is.na(LBXGLU) & is.na(LBXGLT)) ~ 0,
+      
+      TRUE ~ NA_real_
+    )
+  )
+
+table(data1$diabetes, useNA = "ifany")
+
+data1 <- data1 %>%
+  mutate(
+    # BMI
+    BMI_group = case_when(
+      is.na(BMXBMI) ~ NA_real_,
+      BMXBMI >= 30 ~ 1,
+      TRUE ~ 0
+    ),
+    
+    # Waist circumference
+    WC_group = case_when(
+      is.na(BMXWAIST) | is.na(RIAGENDR) ~ NA_real_,
+      RIAGENDR == 1 & BMXWAIST >= 102 ~ 1,
+      RIAGENDR == 1 & BMXWAIST < 102 ~ 0,
+      RIAGENDR == 2 & BMXWAIST >= 88 ~ 1,
+      RIAGENDR == 2 & BMXWAIST < 88 ~ 0,
+      TRUE ~ NA_real_
+    ),
+    
+    # Body fat percentage
+    BF_group = case_when(
+      is.na(DXDTOPF) | is.na(RIAGENDR) ~ NA_real_,
+      RIAGENDR == 1 & DXDTOPF >= 25 ~ 1,
+      RIAGENDR == 1 & DXDTOPF < 25 ~ 0,
+      RIAGENDR == 2 & DXDTOPF >= 35 ~ 1,
+      RIAGENDR == 2 & DXDTOPF < 35 ~ 0,
+      TRUE ~ NA_real_
+    )
+  )
+# 三種肥胖指標使用共同完整樣本
+logitdata <- data1 %>%
+  select(SEQN, RIDAGEYR, RIAGENDR,
+         BMI_group, WC_group, BF_group, diabetes) %>%
+  na.omit()
+logitdata <- logitdata %>%
+  mutate(
+    RIAGENDR = factor(
+      RIAGENDR,
+      levels = c(1, 2),
+      labels = c("Male", "Female")
+    )
+  )
+databmi <- logitdata %>% select(SEQN, RIDAGEYR,RIAGENDR,BMI_group,diabetes)
+datawc <- logitdata %>% select(SEQN, RIDAGEYR,RIAGENDR,WC_group,diabetes)
+databf <- logitdata %>% select(SEQN, RIDAGEYR,RIAGENDR,BF_group,diabetes)
+# 確認樣本數
+nrow(databmi)
+nrow(datawc)
+nrow(databf)
+#羅吉斯迴歸
+model1 <- glm(diabetes~RIDAGEYR+RIAGENDR+BMI_group,data=databmi,family = binomial)
+summary(model1)
+model2 <- glm(diabetes~RIDAGEYR+RIAGENDR+WC_group,data=datawc,family = binomial)
+summary(model2)
+model3 <- glm(diabetes~RIDAGEYR+RIAGENDR+BF_group,data=databf,family = binomial)
+summary(model3)
+for (m in list(model1, model2, model3))
+  print(round(exp(cbind(OR = coef(m), confint(m))), 3))
+
+library(pROC)   
+
+n_before <- nrow(data1)
+
+data1 <- data1 %>%
+  filter(
+    !is.na(diabetes),
+    !is.na(RIDAGEYR), !is.na(RIAGENDR),
+    !is.na(BMXBMI), !is.na(BMXWAIST), !is.na(DXDTOPF)
+  )
+
+c(納入前 = n_before, 分析樣本 = nrow(data1), 排除 = n_before - nrow(data1))
+
+
+# 比較有、沒有糖尿病兩組的年齡、性別、三個肥胖指標和肥胖比例
+library(tableone)
+tab1 <- CreateTableOne(
+  vars = c("RIDAGEYR", "RIAGENDR", "BMXBMI", "BMXWAIST", "DXDTOPF",
+           "BMI_group", "WC_group", "BF_group"),
+  strata = "diabetes", data = data1,
+  factorVars = c("RIAGENDR", "BMI_group", "WC_group", "BF_group")
+)
+print(tab1, showAllLevels = TRUE)
+
+summary(tab1)
+
+# 連續變項的分布（年齡、BMI、腰圍、體脂率）
+library(ggplot2)
+library(tidyr)
+p_cont <- data1 %>%
+  select(RIDAGEYR, BMXBMI, BMXWAIST, DXDTOPF) %>%
+  pivot_longer(everything(), names_to = "var", values_to = "value") %>%
+  filter(!is.na(value)) %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 30, fill = "#257de0", colour = "white") +
+  facet_wrap(~ var, scales = "free",
+             labeller = as_labeller(c(RIDAGEYR = "Age (years)",
+                                      BMXBMI   = "BMI (kg/m²)",
+                                      BMXWAIST = "Waist circumference (cm)",
+                                      DXDTOPF  = "Body fat (%)"))) +
+  labs(x = NULL, y = "Number of participants",
+       title = "Distribution of continuous variables") +
+  theme_minimal()
+p_cont
+ggsave("fig_dist_continuous.png", p_cont, width = 9, height = 6, dpi = 300, bg = "white")
+
+# 類別變項的分布（性別、糖尿病、三種肥胖分組）
+p_cat <- data1 %>%
+  transmute(
+    Sex                   = factor(RIAGENDR,  c(1, 2), c("Men", "Women")),
+    Diabetes              = factor(diabetes,  c(0, 1), c("No", "Yes")),
+    `Obesity (BMI)`       = factor(BMI_group, c(0, 1), c("Not obese", "Obese")),
+    `Obesity (waist)`     = factor(WC_group,  c(0, 1), c("Not obese", "Obese")),
+    `Obesity (body fat)`  = factor(BF_group,  c(0, 1), c("Not obese", "Obese"))
+  ) %>%
+  mutate(across(everything(), as.character)) %>%
+  pivot_longer(everything(), names_to = "var", values_to = "level") %>%
+  filter(!is.na(level)) %>%
+  count(var, level) %>%
+  group_by(var) %>%
+  mutate(pct = n / sum(n) * 100) %>%
+  ggplot(aes(x = level, y = n)) +
+  geom_col(fill = "#257de0", width = 0.6) +
+  geom_text(aes(label = sprintf("%d\n(%.1f%%)", n, pct)), vjust = -0.2, size = 3.5) +
+  facet_wrap(~ var, scales = "free") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.25))) +
+  labs(x = NULL, y = "Number of participants",
+       title = "Distribution of categorical variables") +
+  theme_minimal()
+p_cat
+ggsave("fig_dist_categorical.png", p_cat, width = 10, height = 6, dpi = 300, bg = "white")
+
+
+#整體糖尿病比例和性別
+p_dm_sex <- data1 %>%
+  filter(!is.na(diabetes)) %>%
+  mutate(diabetes = factor(diabetes, labels = c("No diabetes", "Diabetes")),
+         sex = factor(RIAGENDR, levels = c(1, 2), labels = c("Men", "Women"))) %>%
+  count(sex, diabetes) %>%
+  group_by(sex) %>%
+  mutate(pct = n / sum(n) * 100) %>%
+  ggplot(aes(x = sex, y = n, fill = diabetes)) +
+  geom_col(position = "dodge") +
+  geom_text(aes(label = sprintf("%d (%.1f%%)", n, pct)),
+            position = position_dodge(0.9), vjust = -0.3) +
+  labs(x = NULL, y = "Number of participants", fill = NULL,
+       title = "Diabetes status by sex") +
+  theme_minimal()
+p_dm_sex
+sum(is.na(data1$diabetes))
+
+# 肥胖組 vs 非肥胖組的糖尿病盛行率 
+prev <- data1 %>%
+  select(diabetes, BMI_group, WC_group, BF_group) %>%
+  pivot_longer(-diabetes, names_to = "measure", values_to = "obese") %>%
+  filter(!is.na(obese), !is.na(diabetes)) %>%
+  group_by(measure, obese) %>%
+  summarise(prevalence = mean(diabetes) * 100, n = n(), .groups = "drop") %>%
+  mutate(measure = recode(measure, BMI_group = "BMI",
+                          WC_group = "Waist circumference", BF_group = "Body fat %"),
+         obese = factor(obese, levels = c(0, 1), labels = c("Not obese", "Obese")))
+
+p_prev <- ggplot(prev, aes(x = measure, y = prevalence, fill = obese)) +
+  geom_col(position = "dodge") +
+  geom_text(aes(label = sprintf("%.1f%%", prevalence)),
+            position = position_dodge(0.9), vjust = -0.3) +
+  labs(x = NULL, y = "Diabetes prevalence (%)", fill = NULL,
+       title = "Diabetes prevalence by obesity status") +
+  theme_minimal()
+p_prev
+ggsave("fig_prevalence_by_obesity.png", p_prev, width = 8, height = 5, dpi = 300, bg = "white")
+
+
+# 三個肥胖指標在兩組的分布（盒鬚圖）
+p_box <- data1 %>%
+  select(diabetes, BMXBMI, BMXWAIST, DXDTOPF) %>%
+  pivot_longer(-diabetes, names_to = "measure", values_to = "value") %>%
+  filter(!is.na(diabetes), !is.na(value)) %>%
+  mutate(diabetes = factor(diabetes, labels = c("No diabetes", "Diabetes"))) %>%
+  ggplot(aes(x = diabetes, y = value, fill = diabetes)) +
+  geom_boxplot() +
+  facet_wrap(~ measure, scales = "free_y",
+             labeller = as_labeller(c(BMXBMI = "BMI (kg/m²)",
+                                      BMXWAIST = "Waist circumference (cm)",
+                                      DXDTOPF = "Body fat (%)"))) +
+  labs(x = NULL, y = NULL) +
+  theme_minimal() + theme(legend.position = "none")
+p_box
+ggsave("fig_boxplot_obesity_measures.png", p_box, width = 9, height = 5, dpi = 300, bg = "white")
+
+# ROC 曲線和 AUC
+roc_data <- data1 %>%
+  select(diabetes, BMXBMI, BMXWAIST, DXDTOPF) %>%
+  na.omit()
+
+roc_bmi <- roc(roc_data$diabetes,roc_data$BMXBMI)
+roc_wc  <- roc(roc_data$diabetes,roc_data$BMXWAIST)
+roc_bf  <- roc(roc_data$diabetes,roc_data$DXDTOPF)
+ci.auc(roc_bmi); ci.auc(roc_wc); ci.auc(roc_bf)
+
+# 兩兩比較 AUC 有沒有顯著差異
+roc.test(roc_bmi, roc_wc)
+roc.test(roc_bmi, roc_bf)
+roc.test(roc_wc,  roc_bf)
+
+# 三條 ROC 曲線畫在同一張圖
+plot(roc_bmi, col = "black", main = "ROC curves of obesity measures",
+     legacy.axes = TRUE)   
+lines(roc_wc, col = "red")
+lines(roc_bf, col = "blue")
+legend("bottomright", cex = 0.8,
+       legend = c(paste("BMI, AUC =",      round(auc(roc_bmi), 3)),
+                  paste("Waist, AUC =",    round(auc(roc_wc),  3)),
+                  paste("Body fat, AUC =", round(auc(roc_bf),  3))),
+       col = c("black", "red", "blue"), lwd = 2)
+
+
+
+
+library(dplyr)
+library(rpart)
+library(rpart.plot)
+library(caret)
+library(pROC)
+
+
+K <- 10
+
+# ---------- 1. 分析資料 ----------
+ob <- function(x) factor(x, levels = c(0, 1), labels = c("No", "Yes"))
+
+cart_data <- data1 %>%
+  select(RIDAGEYR, RIAGENDR, BMI_group, WC_group, BF_group, diabetes) %>%
+  na.omit() %>%
+  mutate(RIAGENDR = factor(RIAGENDR, c(1, 2), c("Male", "Female")),
+         across(c(BMI_group, WC_group, BF_group), ob),
+         diabetes = factor(diabetes, c(0, 1)))
+
+# ---------- 2. 分層 10 折 (每折糖尿病比例相同) ----------
+set.seed(123)
+fold <- integer(nrow(cart_data))
+for (cl in levels(cart_data$diabetes)) {
+  idx <- which(cart_data$diabetes == cl)
+  fold[idx] <- sample(rep_len(1:K, length(idx)))
+}
+
+# ---------- 3. 訓練/測試分布圖 ----------
+dist <- bind_rows(lapply(1:K, function(k) {
+  cart_data %>%
+    mutate(set = ifelse(fold == k, "Testing", "Training")) %>%
+    group_by(set) %>%
+    summarise(Diabetes = mean(diabetes == "1") * 100,
+              `Obesity (BMI)` = mean(BMI_group == "Yes") * 100,
+              `Obesity (waist)` = mean(WC_group == "Yes") * 100,
+              `Obesity (body fat)` = mean(BF_group == "Yes") * 100) %>%
+    mutate(Fold = k)
+}))
+
+p_dist <- dist %>%
+  pivot_longer(-c(set, Fold), names_to = "var", values_to = "pct") %>%
+  ggplot(aes(factor(Fold), pct, fill = set)) +
+  geom_col(position = "dodge") +
+  facet_wrap(~ var, scales = "free_y") +
+  labs(x = "Fold", y = "Percentage (%)", fill = NULL,
+       title = "Training vs Testing by fold") +
+  theme_minimal()
+print(p_dist)
+ggsave("fig_fold_distribution.png", p_dist, width = 10, height = 6, dpi = 300, bg = "white")
+
+# ---------- 4. CART ----------
+fit_tree <- function(data, formula) {
+  set.seed(123)
+  tree <- rpart(formula, data = data, method = "class",
+                parms = list(prior = c(0.5, 0.5)),
+                control = rpart.control(cp = 0.001, minbucket = 30),model = TRUE)
+  cpt <- tree$cptable
+  valid <- cpt[cpt[, "nsplit"] > 0, , drop = FALSE]
+  if (nrow(valid) == 0) return(tree)
+  prune(tree, cp = valid[which.min(valid[, "xerror"]), "CP"])
+}
+
+get_roc <- function(truth, prob)
+  roc(truth, prob, levels = c("0", "1"), direction = "<", quiet = TRUE)
+
+evaluate <- function(tree, d) {
+  p <- predict(tree, d, type = "prob")[, "1"]
+  tb <- table(factor(as.integer(p >= 0.5), levels = c(0, 1)), d$diabetes)
+  r <- get_roc(d$diabetes, p)
+  list(metrics = data.frame(Accuracy    = sum(diag(tb)) / sum(tb),
+                            Sensitivity = tb["1", "1"] / sum(tb[, "1"]),
+                            Specificity = tb["0", "0"] / sum(tb[, "0"]),
+                            Precision   = tb["1", "1"] / sum(tb["1", ]),
+                            AUC         = as.numeric(auc(r))),
+       roc = r)
+}
+
+run_model <- function(formula, name) {
+  cv <- lapply(1:K, function(k) {
+    tree <- fit_tree(cart_data[fold != k, ], formula)
+    list(Training = evaluate(tree, cart_data[fold != k, ]),
+         Testing  = evaluate(tree, cart_data[fold == k, ]))
+  })
+  
+  perf <- bind_rows(lapply(c("Training", "Testing"), function(s) {
+    m <- bind_rows(lapply(cv, function(x) x[[s]]$metrics))
+    cbind(Model = name, Dataset = s,
+          as.data.frame(t(colMeans(m, na.rm = TRUE))))
+  }))
+  
+  # 樹狀圖：用全部資料建一棵，只用來看結構和切點
+  final <- fit_tree(cart_data, formula)
+  rpart.plot(final, type = 2, extra = 104, fallen.leaves = TRUE,
+             digits = 4, main = name,cex=0.6)
+  
+  list(perf = perf, tree = final,
+       rocs = list(Training = lapply(cv, function(x) x$Training$roc),
+                   Testing  = lapply(cv, function(x) x$Testing$roc)))
+}
+
+formulas <- list(
+  "Base"     = diabetes ~ RIDAGEYR + RIAGENDR,
+  "BMI"      = diabetes ~ BMI_group,
+  "Base+BMI" = diabetes ~ RIDAGEYR + RIAGENDR + BMI_group,
+  "WC"       = diabetes ~ WC_group,
+  "Base+WC"  = diabetes ~ RIDAGEYR + RIAGENDR + WC_group,
+  "BF"       = diabetes ~ BF_group,
+  "Base+BF"  = diabetes ~ RIDAGEYR + RIAGENDR + BF_group
+)
+models <- Map(run_model, formulas, names(formulas))
+
+# ---------- 5. 報表 ----------
+perf <- bind_rows(lapply(models, `[[`, "perf"))
+print(perf, row.names = FALSE, digits = 3)
+
+cut_summary <- function(tree) {
+  f <- tree$frame
+  internal <- f$var != "<leaf>"
+  if (!any(internal)) return(data.frame(Variable = "(no split)", Cutpoint = "-"))
+  rows <- cumsum(c(1, f$ncompete + f$nsurrogate + internal))[which(internal)]
+  data.frame(Variable = as.character(f$var[internal]),
+                 x = unname(tree$splits[rows, "index"])) %>%
+    group_by(Variable) %>%
+    summarise(Cutpoint = switch(Variable[1],
+              RIDAGEYR = paste(sort(unique(x)), collapse = ", "),
+              RIAGENDR = "Male / Female","No / Yes"), .groups = "drop")
+  }
+cuts <- bind_rows(lapply(names(models), function(n)
+    cbind(Model = n, cut_summary(models[[n]]$tree))))
+print(cuts, row.names = FALSE)
+
+# ---------- 6. ROC ----------
+roc_xy <- function(r) {
+  d <- data.frame(fpr = round(1 - r$specificities, 10), tpr = r$sensitivities)
+  d[order(d$fpr, d$tpr), ]
+}
+tpr_at <- function(u, d, side) {
+  if (any(d$fpr == u)) return(side(d$tpr[d$fpr == u]))
+  i <- max(which(d$fpr < u)); j <- min(which(d$fpr > u))
+  d$tpr[i] + (d$tpr[j] - d$tpr[i]) * (u - d$fpr[i]) / (d$fpr[j] - d$fpr[i])
+}
+mean_roc <- function(rocs) {
+  ds <- lapply(rocs, roc_xy)
+  grid <- sort(unique(unlist(lapply(ds, `[[`, "fpr"))))
+  low  <- sapply(grid, function(u) mean(sapply(ds, function(d) tpr_at(u, d, min))))
+  high <- sapply(grid, function(u) mean(sapply(ds, function(d) tpr_at(u, d, max))))
+  data.frame(fpr = rep(grid, each = 2), tpr = as.vector(rbind(low, high)))
+}
+mean_auc <- function(id, s) with(models[[id]]$perf, AUC[Dataset == s])
+
+plot_roc <- function(ids, title) {
+  cols <- c("blue", "red")
+  plot(c(0, 1), c(0, 1), type = "l", lty = 3, col = "grey", asp = 1,
+       xlab = "1 - Specificity", ylab = "Sensitivity", main = title)
+  g <- expand.grid(s = c("Training", "Testing"), i = seq_along(ids),
+                   stringsAsFactors = FALSE)
+  lty <- ifelse(g$s == "Training", 2, 1)
+  for (n in seq_len(nrow(g)))
+    lines(mean_roc(models[[ids[g$i[n]]]]$rocs[[g$s[n]]]),
+          col = cols[g$i[n]], lty = lty[n], lwd = 2)
+  legend("bottomright", cex = 0.65, lwd = 2, col = cols[g$i], lty = lty,
+         legend = sprintf("%s %s AUC = %.3f", ids[g$i], g$s,
+                          mapply(mean_auc, ids[g$i], g$s)))
+}
+
+# 單獨變項三張
+for (v in c("BMI", "WC", "BF")) plot_roc(v, paste(v, "only"))
+# 綜合比較三張
+for (v in c("BMI", "WC", "BF")) plot_roc(c("Base", paste0("Base+", v)), paste("Base vs Base+", v))
